@@ -45,11 +45,11 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Keeps call detection in step with the master toggle whenever the app
-     * comes on screen — e.g. after a restore from backup. There is no
-     * long-running service to bring back any more: "listening" is only the
-     * call-state receiver being enabled, and Android wakes the app by itself
-     * when a call starts, even with the UI closed or after a reboot.
+     * Brings the call-listening service back whenever the app comes on
+     * screen with the master toggle on — after a reboot, or after Android
+     * stopped the service. This is the moment a foreground service is
+     * allowed to be started (the app is visible); it can't be done from
+     * the background or from a boot receiver on current Android versions.
      */
     private fun resumeCallRecordingIfEnabled() {
         val store = RecordingServiceLocator.preferencesStore ?: return
@@ -67,12 +67,7 @@ class MainActivity : ComponentActivity() {
                 // system settings, or the preference came back from a backup
                 // restore on a new device) — show the honest state instead of
                 // an "on" switch that can't record anything.
-                masterEnabled -> {
-                    store.setMasterEnabled(false)
-                    CallRecordingService.stopListening(this@MainActivity)
-                }
-                // Toggle is off: make sure the receiver isn't waking the app for calls.
-                else -> CallRecordingService.stopListening(this@MainActivity)
+                masterEnabled -> store.setMasterEnabled(false)
             }
         }
     }

@@ -18,27 +18,18 @@ import java.util.concurrent.Executor
  * for call forwarding (Phase 3) than for "is a call active right now,
  * and which way" — which is all the recording engine needs.
  *
- * [assumedPreviousState]: the tracker infers direction from the transition
- * that leads to OFFHOOK. Since the service is now started *after* the call
- * went off-hook (by [CallStateReceiver]), the first callback it gets is
- * already OFFHOOK; the receiver passes RINGING here for an incoming call so
- * that first callback is still read as INCOMING (default IDLE = outgoing).
- *
  * Caller must hold READ_PHONE_STATE before calling [start] — but [start]
  * still guards the actual registration call with a try/catch, since
  * permission can be revoked in the gap between the caller's check and this
  * call actually running, and an uncaught SecurityException here would
  * crash the whole service.
  */
-class CallStateTracker(
-    context: Context,
-    assumedPreviousState: Int = TelephonyManager.CALL_STATE_IDLE
-) {
+class CallStateTracker(context: Context) {
 
     private val telephonyManager: TelephonyManager =
         context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
 
-    private var previousState: Int = assumedPreviousState
+    private var previousState: Int = TelephonyManager.CALL_STATE_IDLE
     private var legacyListener: PhoneStateListener? = null
     private var modernCallback: TelephonyCallback? = null
 

@@ -11,13 +11,11 @@ import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
-import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.saimum.callmanager.recording.shizuku.ShizukuBridge
-import com.saimum.callmanager.recording.shizuku.ShizukuState
 import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -32,7 +30,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Owns the real call-recording lifecycle:
@@ -41,19 +38,17 @@ import kotlinx.coroutines.withTimeoutOrNull
  * - reports honest outcomes via [RecordingStatusBus]: a silent capture is
  *   reported as silent, not as a generic success
  *
- * Lifecycle: this is NOT a 24/7 service any more. [CallStateReceiver]
- * (a manifest receiver for PHONE_STATE — woken by Android, no process needs
- * to be alive) starts this service as a foreground (microphone type) service
- * only when a call goes off-hook and recording is enabled for that
- * direction. The service then watches that one call with [CallStateTracker],
- * records it, saves it and calls stopSelf() when the call ends (or the Stop
- * button is used) — so nothing keeps running between calls and the process
- * can be reclaimed by Android immediately afterwards.
- *
- * Android 12+ only lets a foreground service be started from the background
- * for apps that are exempt (e.g. exempted from battery optimization, which
- * Shizuku sets up for this app). If Android refuses, [startForCall] returns
- * false and that call is not recorded — see the README.
+ * Lifecycle: while the master toggle is on, this runs as a *foreground*
+ * service (microphone type) with a low-priority "Call recording is on"
+ * notification, started while the app is on screen. That is deliberate —
+ * a plain background service is stopped by Android soon after the app
+ * leaves the screen, and from Android 11 on a service that wasn't promoted
+ * to foreground *from the foreground* gets silence when it opens the
+ * microphone, and can't be promoted later from the background (Android 12+
+ * background-start limits). Being foreground before any call arrives is
+ * what lets the microphone stay usable when a call starts. While a call is
+ * being recorded the same notification switches to "Recording active" with
+ * a Stop button, then goes back to the listening one.
  *
  * Capture engine: when Shizuku is connected ([ShizukuBridge.isReady]) the call
  * audio is recorded by the Shizuku user service running as the shell user
@@ -107,18 +102,6 @@ class CallRecordingService : Service() {
     /** True once the service has successfully entered the foreground (see [onCreate]). */
     private var isForeground = false
 
-    /** True while [callStateTracker] is watching the current call (one call = one session). */
-    @Volatile
-    private var trackerActive = false
-
-    /**
-     * startId of the command that began (or last re-confirmed) the current
-     * session. Used with stopSelf(startId) so that finishing call #1 can never
-     * stop a service that a newer call #2 has already been started on.
-     */
-    @Volatile
-    private var sessionStartId = 0
-
     private var store: RecordingPreferencesStore? = null
     private var libraryStore: RecordingLibraryStore? = null
     private var settingsStore: RecordingSettingsStore? = null
@@ -133,9 +116,8 @@ class CallRecordingService : Service() {
         createNotificationChannels()
 
         // Must happen right away: this service is started with
-        // startForegroundService() (by CallStateReceiver), which gives us only
-        // a few seconds to call startForeground() — including on the
-        // early-exit paths below.
+        // startForegroundService(), which gives us only a few seconds to
+        // call startForeground() — including on the early-exit paths below.
         isForeground = enterForeground(buildListeningNotification())
         if (!isForeground) {
             // Couldn't become foreground (e.g. RECORD_AUDIO not granted, or
@@ -145,6 +127,7 @@ class CallRecordingService : Service() {
             return
         }
 
+        callStateTracker = CallStateTracker(this)
         audioManager = getSystemService(AUDIO_SERVICE) as? AudioManager
 
         val resolvedStore = RecordingServiceLocator.preferencesStore
@@ -164,67 +147,29 @@ class CallRecordingService : Service() {
         serviceScope.launch {
             settingsStore?.settings?.collect { currentSettings = it }
         }
-    }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!isForeground || store == null) {
-            // onCreate bailed out (see there) — don't keep a half-initialised service alive.
-            stopSelf(startId)
-            return START_NOT_STICKY
-        }
-
-        when (intent?.action) {
-            ACTION_STOP_RECORDING -> serviceScope.launch {
-                finishRecording()
-                stopSelf(startId)
-            }
-            ACTION_CALL_ACTIVE -> {
-                if (trackerActive) {
-                    // Same call announced again (dual-SIM duplicate broadcast, call
-                    // waiting). Every startForegroundService() call expects a
-                    // matching startForeground(), so re-assert the notification.
-                    sessionStartId = startId
-                    refreshForegroundNotification()
-                } else {
-                    val direction = intent?.getStringExtra(EXTRA_DIRECTION)
-                        ?.let { name -> CallDirection.entries.firstOrNull { it.name == name } }
-                    if (direction == null) stopSelf(startId) else beginSession(direction, startId)
-                }
-            }
-            // A null/unknown intent is a stale restart of the old always-on
-            // service (e.g. right after updating the app) — nothing to do.
-            else -> stopSelf(startId)
-        }
-        // Never restarted by Android on its own: a call that ended while we
-        // were dead must not bring a foreground service back from the background.
-        return START_NOT_STICKY
-    }
-
-    /** Starts watching the call that [CallStateReceiver] just saw go off-hook. */
-    private fun beginSession(direction: CallDirection, startId: Int) {
-        sessionStartId = startId
-        trackerActive = true
-
-        // The tracker only ever sees the call already off-hook; tell it what
-        // preceded that so the direction it infers matches the receiver's.
-        val assumedPreviousState = when (direction) {
-            CallDirection.INCOMING -> TelephonyManager.CALL_STATE_RINGING
-            CallDirection.OUTGOING -> TelephonyManager.CALL_STATE_IDLE
-        }
-        val tracker = CallStateTracker(this, assumedPreviousState)
-        callStateTracker = tracker
-
-        val trackerStarted = tracker.start(callbackExecutor) { event ->
+        val trackerStarted = callStateTracker.start(callbackExecutor) { event ->
             handleCallEvent(event)
         }
         if (!trackerStarted) {
             // READ_PHONE_STATE wasn't actually available when this ran —
             // there's nothing useful this service can do without it. Report
             // it honestly (not as a device-capability problem) and stop.
-            trackerActive = false
             RecordingStatusBus.publishEvent(RecordingEvent.PermissionRevoked)
-            stopSelf(startId)
+            stopSelf()
         }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP_RECORDING) {
+            serviceScope.launch { finishRecording() }
+        } else if (isForeground) {
+            // Every startForegroundService() call expects a matching
+            // startForeground(); re-assert whichever notification is current
+            // so a repeated startListening() can't leave one unanswered.
+            refreshForegroundNotification()
+        }
+        return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -257,58 +202,24 @@ class CallRecordingService : Service() {
             }
             is CallEvent.Idle -> {
                 callActive = false
-                // The call is over: finish the recording, then shut everything
-                // down. The session is marked over right now so a new call that
-                // starts while this one is still being saved gets a fresh session.
-                val tracker = callStateTracker
-                val sessionId = sessionStartId
-                trackerActive = false
-                serviceScope.launch {
-                    tracker.stop()
-                    finishRecording()
-                    stopSelf(sessionId)
-                }
+                serviceScope.launch { finishRecording() }
             }
         }
     }
 
     private fun maybeStartRecording(direction: CallDirection) {
-        val sessionId = sessionStartId
-        serviceScope.launch {
-            // Read the settings fresh: this service may have been created a few
-            // milliseconds ago, before the collectors in onCreate emitted anything.
-            store?.preferences?.first()?.let { currentPrefs = it }
-            settingsStore?.settings?.first()?.let { currentSettings = it }
+        if (!currentPrefs.masterEnabled) return
 
-            val directionEnabled = currentPrefs.masterEnabled && when (direction) {
-                CallDirection.INCOMING -> currentPrefs.incomingEnabled
-                CallDirection.OUTGOING -> currentPrefs.outgoingEnabled
-            }
-            if (!directionEnabled) {
-                stopSelf(sessionId) // turned off since the receiver looked — nothing to do
-                return@launch
-            }
-
-            awaitShizukuIfInstalled()
-            startRecording(direction, sessionId)
+        val directionEnabled = when (direction) {
+            CallDirection.INCOMING -> currentPrefs.incomingEnabled
+            CallDirection.OUTGOING -> currentPrefs.outgoingEnabled
         }
+        if (!directionEnabled) return
+
+        serviceScope.launch { startRecording(direction) }
     }
 
-    /**
-     * On a cold start (the process was created by the call broadcast) Shizuku's
-     * binder and recorder service connect asynchronously. Give them a short
-     * moment before falling back to the in-app recorder — which, started from
-     * the background, is the less reliable path. Skipped entirely when Shizuku
-     * isn't installed, and returns early the moment it is ready.
-     */
-    private suspend fun awaitShizukuIfInstalled() {
-        if (ShizukuBridge.isReady() || !ShizukuBridge.isInstalled(this)) return
-        withTimeoutOrNull(SHIZUKU_WAIT_MILLIS) {
-            ShizukuBridge.state.first { it == ShizukuState.READY }
-        }
-    }
-
-    private suspend fun startRecording(direction: CallDirection, sessionId: Int) =
+    private suspend fun startRecording(direction: CallDirection) =
         lifecycleMutex.withLock {
             // Both checks happen under the lock, so they can't go stale
             // between "looked" and "started".
@@ -323,7 +234,7 @@ class CallRecordingService : Service() {
             val startedAt = System.currentTimeMillis()
 
             // Already foreground since onCreate — this just swaps the
-            // startup notification for the "Recording active" one. If
+            // "listening" notification for the "Recording active" one. If
             // the swap fails the recording carries on regardless.
             enterForeground(buildRecordingNotification(startedAt))
 
@@ -370,7 +281,6 @@ class CallRecordingService : Service() {
                         if (shizukuFailure != null) RecordingEvent.ShizukuFailed(shizukuFailure)
                         else RecordingEvent.DeviceUnsupported
                     )
-                    stopSelf(sessionId) // nothing is being recorded — don't linger for the rest of the call
                 }
                 is CallAudioRecorder.StartResult.PermissionDenied -> {
                     refreshForegroundNotification()
@@ -378,7 +288,6 @@ class CallRecordingService : Service() {
                     // not a device limitation, so the persisted capability is
                     // deliberately left untouched.
                     RecordingStatusBus.publishEvent(RecordingEvent.PermissionRevoked)
-                    stopSelf(sessionId)
                 }
             }
         }
@@ -445,15 +354,15 @@ class CallRecordingService : Service() {
         stopSpeakerOverride()
         if (!isCapturing) return@withLock
 
-        val viaShizuku = usingShizuku
-        val avgRms = if (viaShizuku) shizukuRecorder.stop() else audioRecorder.stop()
+        val avgRms = if (usingShizuku) shizukuRecorder.stop() else audioRecorder.stop()
         usingShizuku = false
         val direction = currentDirection
         val outputFile = currentOutputFile
         val durationMillis = (System.currentTimeMillis() - recordingStartedAtMillis).coerceAtLeast(0)
 
-        // No notification swap any more: the caller stops the service as soon
-        // as this returns, which removes the notification.
+        // Back to the quiet "listening" notification — the service itself
+        // stays foreground for as long as the master toggle is on.
+        enterForeground(buildListeningNotification())
         RecordingStatusBus.publishLiveState(RecordingLiveState.Idle)
 
         currentDirection = null
@@ -462,7 +371,7 @@ class CallRecordingService : Service() {
         if (direction == null || outputFile == null) return@withLock
 
         val isSilent = PcmAmplitudeAnalyzer.isSilent(avgRms)
-        updateCapabilityAfterCall(isSilent, durationMillis, viaShizuku)
+        updateCapabilityAfterCall(isSilent, durationMillis)
 
         libraryStore?.addRecording(
             RecordingLibraryItem(
@@ -498,19 +407,14 @@ class CallRecordingService : Service() {
      *   contain speech, and the device wasn't already confirmed working.
      *   A quiet/very short call, or a background start that Android muted,
      *   must not flip a working device to "unavailable".
-     *
-     * Every recording is now started from the background (by the call
-     * broadcast), where Android may mute the in-app microphone — so silence
-     * only counts as evidence against the device when it came through
-     * Shizuku (shell process, not subject to that restriction).
      */
-    private suspend fun updateCapabilityAfterCall(isSilent: Boolean, durationMillis: Long, viaShizuku: Boolean) {
+    private suspend fun updateCapabilityAfterCall(isSilent: Boolean, durationMillis: Long) {
         val prefsStore = store ?: return
         if (!isSilent) {
             prefsStore.setCapability(RecordingCapability.SUPPORTED)
             return
         }
-        if (!isForeground || !viaShizuku || durationMillis < MIN_DURATION_FOR_SILENT_VERDICT_MILLIS) return
+        if (!isForeground || durationMillis < MIN_DURATION_FOR_SILENT_VERDICT_MILLIS) return
         if (prefsStore.capability.first() == RecordingCapability.SUPPORTED) return
         prefsStore.setCapability(RecordingCapability.SILENT)
     }
@@ -597,45 +501,27 @@ class CallRecordingService : Service() {
     companion object {
         private const val TAG = "CallRecordingService"
         const val ACTION_STOP_RECORDING = "com.saimum.callmanager.recording.ACTION_STOP_RECORDING"
-        private const val ACTION_CALL_ACTIVE = "com.saimum.callmanager.recording.ACTION_CALL_ACTIVE"
-        private const val EXTRA_DIRECTION = "direction"
         private const val NOTIFICATION_CHANNEL_ID = "call_recording"
         private const val RESULT_CHANNEL_ID = "call_recording_result"
         private const val NOTIFICATION_ID = 1001
         private const val MIN_DURATION_FOR_SILENT_VERDICT_MILLIS = 5_000L
-        private const val SHIZUKU_WAIT_MILLIS = 2_500L
 
         /**
-         * Called by [CallStateReceiver] when a call has just gone off-hook.
-         * Starts the short-lived recording service for that one call. Returns
-         * false (and logs) if Android refuses a background foreground-service
-         * start — then this call simply isn't recorded. Never throws.
-         */
-        fun startForCall(context: Context, direction: CallDirection): Boolean = try {
-            val intent = Intent(context, CallRecordingService::class.java).apply {
-                action = ACTION_CALL_ACTIVE
-                putExtra(EXTRA_DIRECTION, direction.name)
-            }
-            ContextCompat.startForegroundService(context, intent)
-            true
-        } catch (e: Exception) {
-            // ForegroundServiceStartNotAllowedException (Android 12+) lands here.
-            Log.w(TAG, "Android refused to start the recording service for this call", e)
-            false
-        }
-
-        /**
-         * "Listening" is now just "the call receiver is enabled" — no service
-         * runs. Idempotent and safe to call from anywhere, any time (also from
-         * the background). Name kept so existing callers are unchanged.
+         * Starts the service listening for calls. Safe to call repeatedly.
+         * Call it only while the app is on screen (toggle turned on, or
+         * MainActivity starting) — Android won't let a foreground service
+         * be started from the background. Never throws.
          */
         fun startListening(context: Context) {
-            CallStateReceiver.setEnabled(context, true)
+            try {
+                ContextCompat.startForegroundService(context, Intent(context, CallRecordingService::class.java))
+            } catch (e: Exception) {
+                Log.w(TAG, "Couldn't start the call-listening service", e)
+            }
         }
 
-        /** Master toggle off: stop detecting calls entirely, and end any recording in progress. */
+        /** Stops listening entirely (user turned the master toggle off). */
         fun stopListening(context: Context) {
-            CallStateReceiver.setEnabled(context, false)
             context.stopService(Intent(context, CallRecordingService::class.java))
         }
 

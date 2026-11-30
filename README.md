@@ -42,23 +42,6 @@ same way Shizuku-based call recorders work.
 
 Shizuku has to be running again after a reboot (unless you use root).
 
-## How call detection works
-
-Call Manager has no always-running service. Android wakes the app through a
-manifest-registered `PHONE_STATE` receiver when a call goes off-hook (the app
-UI can be closed, and it keeps working after a reboot). If recording is on for
-that direction, a short-lived foreground service records the call, saves it
-and stops itself when the call ends. Between calls nothing runs.
-
-Limits worth knowing:
-- Android 12+ only lets an app start a foreground service from the background
-  if it is exempt (for example exempted from battery optimization — Shizuku
-  sets this up). Without that, Android may refuse and that call is not recorded.
-- Without Shizuku, the in-app microphone recorder started from the background
-  may be muted by Android (silent recordings on many phones).
-- If you force-stop the app from system settings, Android delivers nothing to
-  it until you open it once again.
-
 ## Permission
 
 |---|---|
@@ -66,7 +49,7 @@ Limits worth knowing:
 | Phone state | Detect when a call starts and ends (required for recording) |
 | Phone calls | Send forwarding codes to your carrier |
 | Notifications | Show the recording status notification (optional) |
-| Foreground service (microphone) | Runs only for the duration of a recorded call (started when the call begins, stopped when it ends) |
+| Foreground service (microphone) | Keep recording while the app is in the background |
 | Modify audio settings | Speakerphone option |
 | Shizuku (optional) | Records call audio as the shell user and grants the permissions above |
 

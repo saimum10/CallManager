@@ -24,23 +24,6 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
     <application>
-        <!--
-            The only always-registered part of call detection: Android wakes the
-            app for PHONE_STATE, so no service has to stay running between calls.
-            Enabled by default (an update must not silently stop detection);
-            CallStateReceiver.setEnabled() switches it off when the master toggle
-            is off. PHONE_STATE is a protected broadcast (system-only sender), so
-            exported="true" cannot be abused by other apps.
-        -->
-        <receiver
-            android:name="com.saimum.callmanager.recording.CallStateReceiver"
-            android:enabled="true"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.PHONE_STATE" />
-            </intent-filter>
-        </receiver>
-
         <service
             android:name="com.saimum.callmanager.recording.CallRecordingService"
             android:exported="false"
