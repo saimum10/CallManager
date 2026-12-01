@@ -152,17 +152,15 @@ class CallRecordingService : Service() {
         isRunning = true
         createNotificationChannels()
 
-        // Must happen right away: this service is started with
-        // startForegroundService(), which gives us only a few seconds to
-        // call startForeground() — including on the early-exit paths below.
+        // Must happen right away: when this service is started with
+        // startForegroundService() we have only a few seconds to call
+        // startForeground().
+        //
+        // If Android refuses (e.g. RECORD_AUDIO not granted, or a background
+        // start), onStartCommand decides what to do: always-on mode can't
+        // work without being foreground and stops; a low-power session was
+        // started with a plain startService() and carries on anyway.
         isForeground = enterForeground(buildListeningNotification())
-        if (!isForeground) {
-            // Couldn't become foreground (e.g. RECORD_AUDIO not granted, or
-            // Android refused a background start). Without it the mic would
-            // be muted during calls, so don't pretend to be listening.
-            stopSelf()
-            return
-        }
 
         callStateTracker = CallStateTracker(this)
         audioManager = getSystemService(AUDIO_SERVICE) as? AudioManager
@@ -194,6 +192,20 @@ class CallRecordingService : Service() {
         // onCreate bailed out and already scheduled the stop.
         if (!initialized) return START_NOT_STICKY
         lastStartId = startId
+
+        // Always-on listening is useless without being foreground (the mic
+        // would be muted during calls) — and a service started with
+        // startForegroundService() MUST become foreground or Android kills
+        // the app. A low-power session started with a plain startService()
+        // has neither problem, so it just carries on without a notification.
+        val foregroundRequired = when (intent?.action) {
+            ACTION_START_SESSION -> intent.getBooleanExtra(EXTRA_FOREGROUND_REQUIRED, false)
+            else -> true
+        }
+        if (!isForeground && foregroundRequired) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         when (intent?.action) {
             ACTION_STOP_RECORDING -> serviceScope.launch { finishRecording() }
@@ -636,6 +648,7 @@ class CallRecordingService : Service() {
         const val ACTION_STOP_RECORDING = "com.saimum.callmanager.recording.ACTION_STOP_RECORDING"
         const val ACTION_START_SESSION = "com.saimum.callmanager.recording.ACTION_START_SESSION"
         private const val EXTRA_DIRECTION = "direction"
+        private const val EXTRA_FOREGROUND_REQUIRED = "foreground_required"
         private const val SHIZUKU_WAIT_MILLIS = 3_000L
         private const val SESSION_NO_ACTIVITY_TIMEOUT_MILLIS = 30_000L
 
@@ -669,20 +682,37 @@ class CallRecordingService : Service() {
 
         /**
          * Low-power mode: starts a recording session for the call that is
-         * being set up. Called from [CallListenerAccessibilityService]; Android
-         * may still refuse a foreground-service start from the background, so this returns false instead of throwing.
+         * being set up. Called from [CallListenerAccessibilityService].
+         *
+         * A plain startService() is tried first: it doesn't force the service
+         * to become a foreground one, so the session still runs (without a
+         * notification) even if Android refuses a microphone foreground
+         * service from the background. Only if Android also refuses the plain
+         * start do we fall back to startForegroundService(), in which case
+         * the service must become foreground or stops itself right away.
+         * Returns false instead of throwing if both are refused.
          * [direction] is null when the caller couldn't tell.
          */
-        fun startSession(context: Context, direction: CallDirection?): Boolean = try {
-            val intent = Intent(context, CallRecordingService::class.java).apply {
-                action = ACTION_START_SESSION
-                direction?.let { putExtra(EXTRA_DIRECTION, it.name) }
+        fun startSession(context: Context, direction: CallDirection?): Boolean {
+            fun sessionIntent(foregroundRequired: Boolean) =
+                Intent(context, CallRecordingService::class.java).apply {
+                    action = ACTION_START_SESSION
+                    direction?.let { putExtra(EXTRA_DIRECTION, it.name) }
+                    putExtra(EXTRA_FOREGROUND_REQUIRED, foregroundRequired)
+                }
+            return try {
+                context.startService(sessionIntent(foregroundRequired = false))
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "Plain service start refused; trying a foreground start", e)
+                try {
+                    ContextCompat.startForegroundService(context, sessionIntent(foregroundRequired = true))
+                    true
+                } catch (e2: Exception) {
+                    Log.w(TAG, "Couldn't start a recording session for this call", e2)
+                    false
+                }
             }
-            ContextCompat.startForegroundService(context, intent)
-            true
-        } catch (e: Exception) {
-            Log.w(TAG, "Couldn't start a recording session for this call", e)
-            false
         }
 
         /** Stops listening entirely (user turned the master toggle off). */

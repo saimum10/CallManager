@@ -59,8 +59,11 @@ short recording session that follows that one call and stops itself afterwards.
 3. Come back to the app; the switch is now on.
 
 - Works best with Shizuku connected and the app exempt from battery
-  optimization (the Shizuku card does both). Android may still refuse to start
-  a foreground service / open the mic from the background on some versions.
+  optimization (the Shizuku card does both). The session is started as a plain
+  service, so it still runs — without a notification — if Android refuses a
+  microphone foreground service from the background. With Shizuku the audio is
+  captured outside the app; without it, the in-app microphone may come out
+  silent in that case.
 - Right after a call starts the app waits up to 3 s for Shizuku to reconnect
   before recording.
 - If a call isn't recorded, check `adb logcat -s CallListenerA11y
