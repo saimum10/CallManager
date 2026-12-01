@@ -30,20 +30,19 @@
             android:foregroundServiceType="microphone" />
 
         <!--
-            Low-power mode: once the user gives this app the "Caller ID & spam
-            app" (call screening) role, Android binds this service when a call
-            comes in or goes out. It lets the call through untouched and uses
-            that moment to start a short recording session. Does nothing
-            unless low-power mode is on (see CallWakeScreeningService).
+            Low-power mode: Android itself wakes the app when the call state
+            changes, so no always-on service is needed. exported=false is
+            fine — the system is allowed to deliver its own broadcasts to a
+            non-exported receiver. The receiver does nothing unless the user
+            turned on low-power mode (see CallStateReceiver).
         -->
-        <service
-            android:name="com.saimum.callmanager.recording.CallWakeScreeningService"
-            android:exported="true"
-            android:permission="android.permission.BIND_SCREENING_SERVICE">
+        <receiver
+            android:name="com.saimum.callmanager.recording.CallStateReceiver"
+            android:exported="false">
             <intent-filter>
-                <action android:name="android.telecom.CallScreeningService" />
+                <action android:name="android.intent.action.PHONE_STATE" />
             </intent-filter>
-        </service>
+        </receiver>
     </application>
 
 </manifest>

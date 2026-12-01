@@ -15,7 +15,6 @@ import com.saimum.callmanager.recording.RecordingEvent
 import com.saimum.callmanager.recording.RecordingLibraryItem
 import com.saimum.callmanager.recording.RecordingLiveState
 import com.saimum.callmanager.recording.RecordingPreferences
-import com.saimum.callmanager.recording.CallScreeningRole
 import com.saimum.callmanager.recording.RecordingServiceLocator
 import com.saimum.callmanager.recording.RecordingStatusBus
 import com.saimum.callmanager.recording.shizuku.ShizukuBridge
@@ -163,9 +162,8 @@ class RecordingViewModel(application: Application) : AndroidViewModel(applicatio
             if (probeResult != RecordingCapability.INIT_UNSUPPORTED) {
                 store?.setMasterEnabled(true)
                 // In low-power mode nothing needs to stay running — the
-                // call-screening service wakes the app when a call starts.
-                val lowPowerMode = RecordingServiceLocator.settingsStore?.settings?.first()?.lowPowerMode == true &&
-                    CallScreeningRole.isHeld(getApplication())
+                // system wakes the app when a call starts.
+                val lowPowerMode = RecordingServiceLocator.settingsStore?.settings?.first()?.lowPowerMode == true
                 if (!lowPowerMode) CallRecordingService.startListening(getApplication())
             }
             // If INIT_UNSUPPORTED, we deliberately do NOT enable the master

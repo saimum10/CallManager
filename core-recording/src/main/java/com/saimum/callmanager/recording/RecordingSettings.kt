@@ -30,13 +30,15 @@ data class RecordingSettings(
     val forceSpeakerphoneWhileRecording: Boolean = false,
     /**
      * Low-power (on-demand) mode: no always-on foreground service and no
-     * permanent notification. Needs the call-screening role: Android then
-     * binds [CallWakeScreeningService] when a call comes in or goes out, and
-     * that wakes a recording session which lives only for that one call.
+     * permanent notification. A manifest-registered PHONE_STATE receiver
+     * ([CallStateReceiver]) lets Android wake the app only when a call
+     * starts; the recording service then lives for the length of that one
+     * call and stops itself afterwards.
      *
      * Trade-off: Android restricts starting a foreground service / opening
-     * the microphone from the background, so this may not work on every
-     * Android version — turn it off if calls stop being recorded. Off by default.
+     * the microphone from the background. This works best with Shizuku
+     * (audio is captured in the shell process) and the app exempt from
+     * battery optimization. Off by default.
      */
     val lowPowerMode: Boolean = false
 )
