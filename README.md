@@ -46,18 +46,27 @@ Shizuku has to be running again after a reboot (unless you use root).
 
 By default the app keeps a small foreground service (with a notification)
 running so the microphone is usable the moment a call starts. **Settings →
-Call recording → Low-power mode** removes that: a manifest-registered
-`PHONE_STATE` receiver lets Android wake the app only when a call starts, the
-recording service lives for that one call, then stops itself.
+Call recording → Low-power mode** removes that. Instead a tiny accessibility
+service, **Call Manager call listener**, watches the call state. It subscribes
+to no accessibility events and can't read the screen — Android just keeps an
+enabled accessibility service alive without a notification, and treats it as a
+legitimate background component. When a call rings or is dialed it starts a
+short recording session that follows that one call and stops itself afterwards.
+
+1. Turn on Low-power mode — the app opens Accessibility settings.
+2. Switch on **Call Manager call listener** (Android 13+, if it's greyed out:
+   App info → ⋮ → *Allow restricted settings* first).
+3. Come back to the app; the switch is now on.
 
 - Works best with Shizuku connected and the app exempt from battery
-  optimization (the Shizuku card does both). Without them, Android 12+ may
-  refuse to start a foreground service / open the mic from the background.
-- Right after the app process is started by a call, the app waits up to 3 s
-  for Shizuku to reconnect, so the first moments of a call can be missed.
-- If a call isn't recorded, check `adb logcat -s CallStateReceiver
+  optimization (the Shizuku card does both). Android may still refuse to start
+  a foreground service / open the mic from the background on some versions.
+- Right after a call starts the app waits up to 3 s for Shizuku to reconnect
+  before recording.
+- If a call isn't recorded, check `adb logcat -s CallListenerA11y
   CallRecordingService` — it logs when Android refuses the start. Then turn
-  low-power mode off to get the always-on behaviour back.
+  low-power mode off to get the always-on behaviour back. If the accessibility
+  service gets switched off, the app falls back to always-on on its next launch.
 
 ## Permission
 

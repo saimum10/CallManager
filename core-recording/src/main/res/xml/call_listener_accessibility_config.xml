@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Deliberately the emptiest accessibility service possible: it subscribes to
+    no accessibility events and cannot read any window content. The only reason
+    it exists is that Android keeps an enabled accessibility service alive
+    without a notification and lets it start a recording from the background —
+    see CallListenerAccessibilityService.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/call_listener_accessibility_description"
+    android:notificationTimeout="100" />

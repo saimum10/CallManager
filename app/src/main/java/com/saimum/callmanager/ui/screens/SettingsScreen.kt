@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -46,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.saimum.callmanager.data.ThemeMode
 import com.saimum.callmanager.recording.AutoDeleteInterval
+import com.saimum.callmanager.recording.CallListenerAccessibilityService
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -54,6 +56,13 @@ fun SettingsScreen(onBack: () -> Unit, viewModel: SettingsViewModel = viewModel(
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    // Opens the system Accessibility settings; turning low-power mode on only
+    // counts if the user actually switched the call listener on there.
+    val accessibilitySettingsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (CallListenerAccessibilityService.isEnabled(context)) viewModel.setLowPowerMode(true)
+    }
 
     LaunchedEffect(Unit) {
         viewModel.refreshPermissionStatuses(context)
@@ -110,14 +119,29 @@ fun SettingsScreen(onBack: () -> Unit, viewModel: SettingsViewModel = viewModel(
                 SettingsSwitchRow(
                     label = "Low-power mode (no always-on service)",
                     checked = uiState.recordingSettings.lowPowerMode,
-                    onCheckedChange = viewModel::setLowPowerMode
+                    onCheckedChange = { enabled ->
+                        when {
+                            !enabled -> viewModel.setLowPowerMode(false)
+                            CallListenerAccessibilityService.isEnabled(context) -> viewModel.setLowPowerMode(true)
+                            else -> {
+                                Toast.makeText(
+                                    context,
+                                    "Turn on \"Call Manager call listener\" in Accessibility settings",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                accessibilitySettingsLauncher.launch(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            }
+                        }
+                    }
                 )
                 Text(
-                    "Removes the permanent notification and the background service — " +
-                        "Android wakes the app only when a call starts. Works best with " +
-                        "Shizuku connected (audio is captured outside the app) and the app " +
-                        "exempt from battery optimization. Without those, Android may refuse " +
-                        "to start recording from the background; if calls stop being " +
+                    "Removes the permanent notification and the always-running service. " +
+                        "Instead a tiny \"Call Manager call listener\" accessibility service " +
+                        "(no screen access, no events) watches for calls, and recording runs " +
+                        "only for that call. Turn it on once: Settings → Accessibility → " +
+                        "Installed apps → Call Manager call listener. On Android 13+ you may " +
+                        "first need App info → ⋮ → Allow restricted settings. Android may still " +
+                        "refuse to open the microphone from the background; if calls stop being " +
                         "recorded, turn this off.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -13,6 +13,7 @@ import com.saimum.callmanager.data.ThemeMode
 import com.saimum.callmanager.data.ThemePreferencesStore
 import com.saimum.callmanager.recording.AutoDeleteInterval
 import com.saimum.callmanager.recording.CallRecordingService
+import com.saimum.callmanager.recording.CallListenerAccessibilityService
 import com.saimum.callmanager.recording.RecordingSettings
 import com.saimum.callmanager.recording.RecordingServiceLocator
 import java.io.File
@@ -118,6 +119,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
      */
     fun setLowPowerMode(enabled: Boolean) {
         val app = getApplication<Application>()
+        // Without the accessibility service switched on nothing would watch
+        // for calls, so turning this on would just stop all recording.
+        if (enabled && !CallListenerAccessibilityService.isEnabled(app)) return
         viewModelScope.launch {
             settingsStore?.update { it.copy(lowPowerMode = enabled) }
             val master = RecordingServiceLocator.preferencesStore?.preferences?.first()?.masterEnabled == true

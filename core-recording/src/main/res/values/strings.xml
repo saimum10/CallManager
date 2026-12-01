@@ -9,5 +9,7 @@
     <string name="recording_result_channel_description">Notifies when a call recording finishes</string>
     <string name="recording_result_saved_title">Recording saved</string>
     <string name="recording_result_silent_title">Recording saved (no audio detected)</string>
+    <string name="call_listener_accessibility_label">Call Manager call listener</string>
+    <string name="call_listener_accessibility_description">Only used by Call Manager\u2019s low-power mode, to notice when a phone call starts so it can be recorded. It does not read your screen or what you type.</string>
 </resources>
 

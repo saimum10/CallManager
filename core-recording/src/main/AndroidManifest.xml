@@ -30,19 +30,24 @@
             android:foregroundServiceType="microphone" />
 
         <!--
-            Low-power mode: Android itself wakes the app when the call state
-            changes, so no always-on service is needed. exported=false is
-            fine — the system is allowed to deliver its own broadcasts to a
-            non-exported receiver. The receiver does nothing unless the user
-            turned on low-power mode (see CallStateReceiver).
+            Low-power mode: a do-nothing accessibility service (no events, no
+            window access — see the xml config). Once the user enables it,
+            Android keeps it alive without any notification, and it starts a
+            short recording session when a call rings or is dialed. Idle
+            unless low-power mode is on (see CallListenerAccessibilityService).
         -->
-        <receiver
-            android:name="com.saimum.callmanager.recording.CallStateReceiver"
-            android:exported="false">
+        <service
+            android:name="com.saimum.callmanager.recording.CallListenerAccessibilityService"
+            android:exported="true"
+            android:label="@string/call_listener_accessibility_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
-                <action android:name="android.intent.action.PHONE_STATE" />
+                <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
-        </receiver>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/call_listener_accessibility_config" />
+        </service>
     </application>
 
 </manifest>
