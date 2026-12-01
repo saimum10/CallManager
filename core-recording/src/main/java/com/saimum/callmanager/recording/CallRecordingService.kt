@@ -53,11 +53,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  * a Stop button, then goes back to the listening one.
  *
  * Low-power (on-demand) mode: with [RecordingSettings.lowPowerMode] on, the
- * service is NOT kept running. [CallStateReceiver] (woken by Android on every
- * call-state change) starts it with [ACTION_CALL_STARTED] when a call is
- * answered/dialed and with [ACTION_CALL_ENDED] when the call is over; the
- * service records that one call and stops itself. In this mode it doesn't
- * run [CallStateTracker] at all.
+ * service is NOT kept running. While the app holds the call-screening role,
+ * [CallWakeScreeningService] is bound by Android for every call and starts
+ * this service with [ACTION_START_SESSION]. The service then runs a *session*:
+ * it listens for call state only until that one call is over, records it, and
+ * stops itself.
  *
  * Capture engine: when Shizuku is connected ([ShizukuBridge.isReady]) the call
  * audio is recorded by the Shizuku user service running as the shell user
@@ -118,12 +118,24 @@ class CallRecordingService : Service() {
     private var trackerRunning = false
 
     /**
-     * True when this service instance was started for a single call by
-     * [CallStateReceiver] (low-power mode): it stops itself when the call
-     * ends, and a background-started recording that Android muted must not
-     * be taken as proof the device can't record.
+     * True when this service instance was started for a single call session
+     * by [CallWakeScreeningService] (low-power mode): it stops itself when
+     * the call ends, and a background-started recording that Android muted
+     * must not be taken as proof the device can't record.
      */
     private var onDemand = false
+
+    /** Session mode: true once the phone has left idle for this session's call (ringing or off-hook). */
+    @Volatile
+    private var sawCallActivity = false
+
+    /** Session mode: direction reported by the call-screening service, when it knew it. */
+    @Volatile
+    private var sessionDirectionHint: CallDirection? = null
+
+    /** Latest start id, so [stopSelf] with it never cuts off a newer start. */
+    @Volatile
+    private var lastStartId = 0
 
     private var store: RecordingPreferencesStore? = null
     private var libraryStore: RecordingLibraryStore? = null
@@ -180,34 +192,26 @@ class CallRecordingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // onCreate bailed out and already scheduled the stop.
         if (!initialized) return START_NOT_STICKY
+        lastStartId = startId
 
         when (intent?.action) {
             ACTION_STOP_RECORDING -> serviceScope.launch { finishRecording() }
 
-            ACTION_CALL_STARTED -> {
-                val direction = intent.getStringExtra(EXTRA_DIRECTION)
+            ACTION_START_SESSION -> {
+                sessionDirectionHint = intent.getStringExtra(EXTRA_DIRECTION)
                     ?.let { name -> runCatching { CallDirection.valueOf(name) }.getOrNull() }
-                    ?: CallDirection.OUTGOING
-                if (!trackerRunning) onDemand = true
-                callActive = true
-                serviceScope.launch { beginOnDemandRecording(direction, startId) }
-                return START_NOT_STICKY
-            }
-
-            ACTION_CALL_ENDED -> {
-                callActive = false
-                serviceScope.launch {
-                    finishRecording()
-                    // Only the latest start id actually stops the service, so
-                    // a new call that started meanwhile isn't cut off.
-                    if (onDemand) stopSelf(startId)
+                // Already following calls (always-on mode or a session in
+                // progress) — nothing more to set up.
+                if (!trackerRunning) {
+                    onDemand = true
+                    serviceScope.launch { beginSession() }
                 }
                 return START_NOT_STICKY
             }
 
             else -> {
                 // Always-on mode: (re)start listening for calls.
-                startTrackingIfNeeded()
+                startTracking(session = false)
                 if (isForeground) {
                     // Every startForegroundService() call expects a matching
                     // startForeground(); re-assert whichever notification is current
@@ -219,16 +223,22 @@ class CallRecordingService : Service() {
         return if (onDemand) START_NOT_STICKY else START_STICKY
     }
 
-    /** Always-on mode: registers the call-state listener once. */
-    private fun startTrackingIfNeeded() {
+    /**
+     * Registers the call-state listener once. [session] = true is low-power
+     * mode: the listener lives only for this one call, so it must not look
+     * like the always-on service to [CallWakeScreeningService].
+     */
+    private fun startTracking(session: Boolean) {
         if (trackerRunning) return
         val trackerStarted = callStateTracker.start(callbackExecutor) { event ->
             handleCallEvent(event)
         }
         if (trackerStarted) {
             trackerRunning = true
-            isTrackingCalls = true
-            onDemand = false
+            if (!session) {
+                isTrackingCalls = true
+                onDemand = false
+            }
         } else {
             // READ_PHONE_STATE wasn't actually available when this ran —
             // there's nothing useful this service can do without it. Report
@@ -239,26 +249,26 @@ class CallRecordingService : Service() {
     }
 
     /**
-     * Low-power mode: the receiver told us a call just began. This process may
-     * be freshly created, so the cached preferences are still defaults —
-     * load the real ones before deciding anything.
+     * Low-power mode: a call is being set up (ringing or dialing). This
+     * process may be freshly created, so the cached preferences are still
+     * defaults — load the real ones first, then follow the call.
      */
-    private suspend fun beginOnDemandRecording(direction: CallDirection, startId: Int) {
-        val prefsStore = store
-        if (prefsStore != null) currentPrefs = prefsStore.preferences.first()
+    private suspend fun beginSession() {
+        store?.let { currentPrefs = it.preferences.first() }
         settingsStore?.let { currentSettings = it.settings.first() }
+        if (!currentPrefs.masterEnabled) {
+            stopSelf(lastStartId)
+            return
+        }
+        startTracking(session = true)
 
-        val directionEnabled = when (direction) {
-            CallDirection.INCOMING -> currentPrefs.incomingEnabled
-            CallDirection.OUTGOING -> currentPrefs.outgoingEnabled
+        // Safety net: if the phone never leaves idle (call rejected before
+        // it started, screening for something that never connected), don't
+        // sit in the foreground with a notification.
+        serviceScope.launch {
+            delay(SESSION_NO_ACTIVITY_TIMEOUT_MILLIS)
+            if (!sawCallActivity) stopSelf(lastStartId)
         }
-        if (currentPrefs.masterEnabled && directionEnabled) {
-            awaitShizukuIfPresent()
-            startRecording(direction)
-        }
-        // Nothing is being recorded (disabled, failed, or the call already
-        // ended): don't sit in the foreground with a notification.
-        if (onDemand && !isCapturing) stopSelf(startId)
     }
 
     /**
@@ -298,14 +308,26 @@ class CallRecordingService : Service() {
 
     private fun handleCallEvent(event: CallEvent) {
         when (event) {
-            is CallEvent.Ringing -> Unit // wait for Active — nothing to record yet
+            is CallEvent.Ringing -> {
+                sawCallActivity = true // nothing to record yet — wait for Active
+            }
             is CallEvent.Active -> {
+                sawCallActivity = true
                 callActive = true
-                maybeStartRecording(event.direction)
+                // The screening service knows the direction for sure; the
+                // state sequence is the fallback (and the only source in always-on mode).
+                maybeStartRecording(sessionDirectionHint ?: event.direction)
             }
             is CallEvent.Idle -> {
+                // A freshly registered listener reports the current state:
+                // in a session that is IDLE until the call actually rings or
+                // dials. Don't treat that as the call being over.
+                if (onDemand && !sawCallActivity) return
                 callActive = false
-                serviceScope.launch { finishRecording() }
+                serviceScope.launch {
+                    finishRecording()
+                    if (onDemand) stopSelf(lastStartId)
+                }
             }
         }
     }
@@ -319,7 +341,11 @@ class CallRecordingService : Service() {
         }
         if (!directionEnabled) return
 
-        serviceScope.launch { startRecording(direction) }
+        serviceScope.launch {
+            // A freshly started process needs a moment to reconnect to Shizuku.
+            if (onDemand) awaitShizukuIfPresent()
+            startRecording(direction)
+        }
     }
 
     private suspend fun startRecording(direction: CallDirection) =
@@ -604,10 +630,10 @@ class CallRecordingService : Service() {
     companion object {
         private const val TAG = "CallRecordingService"
         const val ACTION_STOP_RECORDING = "com.saimum.callmanager.recording.ACTION_STOP_RECORDING"
-        const val ACTION_CALL_STARTED = "com.saimum.callmanager.recording.ACTION_CALL_STARTED"
-        const val ACTION_CALL_ENDED = "com.saimum.callmanager.recording.ACTION_CALL_ENDED"
+        const val ACTION_START_SESSION = "com.saimum.callmanager.recording.ACTION_START_SESSION"
         private const val EXTRA_DIRECTION = "direction"
         private const val SHIZUKU_WAIT_MILLIS = 3_000L
+        private const val SESSION_NO_ACTIVITY_TIMEOUT_MILLIS = 30_000L
 
         /** True while a service instance exists in this process (either mode). */
         @Volatile
@@ -638,32 +664,22 @@ class CallRecordingService : Service() {
         }
 
         /**
-         * Low-power mode: starts the service for the call that just began.
-         * Called from [CallStateReceiver] — i.e. from the background — so
-         * Android may refuse; returns false instead of throwing then.
+         * Low-power mode: starts a recording session for the call that is
+         * being set up. Called from [CallWakeScreeningService] while Android
+         * has it bound; Android may still refuse a foreground-service start
+         * from the background, so this returns false instead of throwing.
+         * [direction] is null when the screening service couldn't tell.
          */
-        fun beginCallRecording(context: Context, direction: CallDirection): Boolean = try {
+        fun startSession(context: Context, direction: CallDirection?): Boolean = try {
             val intent = Intent(context, CallRecordingService::class.java).apply {
-                action = ACTION_CALL_STARTED
-                putExtra(EXTRA_DIRECTION, direction.name)
+                action = ACTION_START_SESSION
+                direction?.let { putExtra(EXTRA_DIRECTION, it.name) }
             }
             ContextCompat.startForegroundService(context, intent)
             true
         } catch (e: Exception) {
-            Log.w(TAG, "Couldn't start the service for this call", e)
+            Log.w(TAG, "Couldn't start a recording session for this call", e)
             false
-        }
-
-        /** Low-power mode: the call is over — finish the recording and stop. No-op if nothing is running. */
-        fun endCallRecording(context: Context) {
-            if (!isRunning) return
-            try {
-                context.startService(
-                    Intent(context, CallRecordingService::class.java).apply { action = ACTION_CALL_ENDED }
-                )
-            } catch (e: Exception) {
-                Log.w(TAG, "Couldn't tell the service the call ended", e)
-            }
         }
 
         /** Stops listening entirely (user turned the master toggle off). */

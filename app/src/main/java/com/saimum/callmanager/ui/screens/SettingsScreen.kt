@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -46,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.saimum.callmanager.data.ThemeMode
 import com.saimum.callmanager.recording.AutoDeleteInterval
+import com.saimum.callmanager.recording.CallScreeningRole
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -54,6 +56,12 @@ fun SettingsScreen(onBack: () -> Unit, viewModel: SettingsViewModel = viewModel(
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    // Shown by the system; turning low-power mode on only counts if the user accepted.
+    val callScreeningRoleLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (CallScreeningRole.isHeld(context)) viewModel.setLowPowerMode(true)
+    }
 
     LaunchedEffect(Unit) {
         viewModel.refreshPermissionStatuses(context)
@@ -110,15 +118,32 @@ fun SettingsScreen(onBack: () -> Unit, viewModel: SettingsViewModel = viewModel(
                 SettingsSwitchRow(
                     label = "Low-power mode (no always-on service)",
                     checked = uiState.recordingSettings.lowPowerMode,
-                    onCheckedChange = viewModel::setLowPowerMode
+                    onCheckedChange = { enabled ->
+                        when {
+                            !enabled -> viewModel.setLowPowerMode(false)
+                            CallScreeningRole.isHeld(context) -> viewModel.setLowPowerMode(true)
+                            else -> {
+                                val request = CallScreeningRole.createRequestIntent(context)
+                                if (request != null) {
+                                    callScreeningRoleLauncher.launch(request)
+                                } else {
+                                    Toast.makeText(
+                                        context,
+                                        "This phone doesn't offer the call-screening role",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
                 )
                 Text(
-                    "Removes the permanent notification and the background service — " +
-                        "Android wakes the app only when a call starts. Works best with " +
-                        "Shizuku connected (audio is captured outside the app) and the app " +
-                        "exempt from battery optimization. Without those, Android may refuse " +
-                        "to start recording from the background; if calls stop being " +
-                        "recorded, turn this off.",
+                    "Removes the permanent notification and the background service. " +
+                        "Needs the \"Caller ID & spam app\" role: Android then tells the app " +
+                        "when a call starts or comes in (calls are never blocked or changed), " +
+                        "and recording runs only for that call. Another caller-ID app " +
+                        "(e.g. Truecaller) loses that role. Android may refuse to start " +
+                        "recording from the background; if calls stop being recorded, turn this off.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

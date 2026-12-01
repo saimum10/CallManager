@@ -14,6 +14,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.saimum.callmanager.data.ThemeMode
 import com.saimum.callmanager.recording.CallRecordingService
+import com.saimum.callmanager.recording.CallScreeningRole
 import com.saimum.callmanager.recording.RecordingServiceLocator
 import com.saimum.callmanager.ui.navigation.CallManagerNavHost
 import com.saimum.callmanager.ui.theme.CallManagerTheme
@@ -60,12 +61,20 @@ class MainActivity : ComponentActivity() {
                 Manifest.permission.READ_PHONE_STATE
             ).all { ContextCompat.checkSelfPermission(this@MainActivity, it) == PackageManager.PERMISSION_GRANTED }
 
-            val lowPowerMode = RecordingServiceLocator.settingsStore?.settings?.first()?.lowPowerMode == true
+            val settingsStore = RecordingServiceLocator.settingsStore
+            var lowPowerMode = settingsStore?.settings?.first()?.lowPowerMode == true
+            // Low-power mode only works while this app still holds the
+            // call-screening role. If the user gave it to another app, fall
+            // back to always-on listening instead of silently recording nothing.
+            if (lowPowerMode && !CallScreeningRole.isHeld(this@MainActivity)) {
+                settingsStore?.update { it.copy(lowPowerMode = false) }
+                lowPowerMode = false
+            }
 
             when {
-                // Low-power mode: Android wakes the app per call via
-                // CallStateReceiver — nothing to keep running. Drop a
-                // leftover always-on service if one is still alive.
+                // Low-power mode: Android binds the call-screening service per
+                // call — nothing to keep running. Drop a leftover always-on
+                // service if one is still alive.
                 masterEnabled && permissionsGranted && lowPowerMode ->
                     if (CallRecordingService.isTrackingCalls) CallRecordingService.stopListening(this@MainActivity)
                 masterEnabled && permissionsGranted ->
