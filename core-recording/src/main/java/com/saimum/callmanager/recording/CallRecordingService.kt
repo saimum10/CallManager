@@ -16,6 +16,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.saimum.callmanager.recording.shizuku.ShizukuBridge
+import com.saimum.callmanager.recording.shizuku.ShizukuState
 import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -30,6 +31,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Owns the real call-recording lifecycle:
@@ -49,6 +51,13 @@ import kotlinx.coroutines.sync.withLock
  * what lets the microphone stay usable when a call starts. While a call is
  * being recorded the same notification switches to "Recording active" with
  * a Stop button, then goes back to the listening one.
+ *
+ * Low-power (on-demand) mode: with [RecordingSettings.lowPowerMode] on, the
+ * service is NOT kept running. [CallStateReceiver] (woken by Android on every
+ * call-state change) starts it with [ACTION_CALL_STARTED] when a call is
+ * answered/dialed and with [ACTION_CALL_ENDED] when the call is over; the
+ * service records that one call and stops itself. In this mode it doesn't
+ * run [CallStateTracker] at all.
  *
  * Capture engine: when Shizuku is connected ([ShizukuBridge.isReady]) the call
  * audio is recorded by the Shizuku user service running as the shell user
@@ -102,6 +111,20 @@ class CallRecordingService : Service() {
     /** True once the service has successfully entered the foreground (see [onCreate]). */
     private var isForeground = false
 
+    /** True once [onCreate] finished its setup; false if it bailed out and scheduled a stop. */
+    private var initialized = false
+
+    /** True while this service's own [CallStateTracker] is registered (always-on mode). */
+    private var trackerRunning = false
+
+    /**
+     * True when this service instance was started for a single call by
+     * [CallStateReceiver] (low-power mode): it stops itself when the call
+     * ends, and a background-started recording that Android muted must not
+     * be taken as proof the device can't record.
+     */
+    private var onDemand = false
+
     private var store: RecordingPreferencesStore? = null
     private var libraryStore: RecordingLibraryStore? = null
     private var settingsStore: RecordingSettingsStore? = null
@@ -113,6 +136,7 @@ class CallRecordingService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         createNotificationChannels()
 
         // Must happen right away: this service is started with
@@ -148,10 +172,64 @@ class CallRecordingService : Service() {
             settingsStore?.settings?.collect { currentSettings = it }
         }
 
+        // The call tracker is started from onStartCommand (always-on mode) —
+        // not here — so an on-demand start doesn't also register it.
+        initialized = true
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // onCreate bailed out and already scheduled the stop.
+        if (!initialized) return START_NOT_STICKY
+
+        when (intent?.action) {
+            ACTION_STOP_RECORDING -> serviceScope.launch { finishRecording() }
+
+            ACTION_CALL_STARTED -> {
+                val direction = intent.getStringExtra(EXTRA_DIRECTION)
+                    ?.let { name -> runCatching { CallDirection.valueOf(name) }.getOrNull() }
+                    ?: CallDirection.OUTGOING
+                if (!trackerRunning) onDemand = true
+                callActive = true
+                serviceScope.launch { beginOnDemandRecording(direction, startId) }
+                return START_NOT_STICKY
+            }
+
+            ACTION_CALL_ENDED -> {
+                callActive = false
+                serviceScope.launch {
+                    finishRecording()
+                    // Only the latest start id actually stops the service, so
+                    // a new call that started meanwhile isn't cut off.
+                    if (onDemand) stopSelf(startId)
+                }
+                return START_NOT_STICKY
+            }
+
+            else -> {
+                // Always-on mode: (re)start listening for calls.
+                startTrackingIfNeeded()
+                if (isForeground) {
+                    // Every startForegroundService() call expects a matching
+                    // startForeground(); re-assert whichever notification is current
+                    // so a repeated startListening() can't leave one unanswered.
+                    refreshForegroundNotification()
+                }
+            }
+        }
+        return if (onDemand) START_NOT_STICKY else START_STICKY
+    }
+
+    /** Always-on mode: registers the call-state listener once. */
+    private fun startTrackingIfNeeded() {
+        if (trackerRunning) return
         val trackerStarted = callStateTracker.start(callbackExecutor) { event ->
             handleCallEvent(event)
         }
-        if (!trackerStarted) {
+        if (trackerStarted) {
+            trackerRunning = true
+            isTrackingCalls = true
+            onDemand = false
+        } else {
             // READ_PHONE_STATE wasn't actually available when this ran —
             // there's nothing useful this service can do without it. Report
             // it honestly (not as a device-capability problem) and stop.
@@ -160,21 +238,46 @@ class CallRecordingService : Service() {
         }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP_RECORDING) {
-            serviceScope.launch { finishRecording() }
-        } else if (isForeground) {
-            // Every startForegroundService() call expects a matching
-            // startForeground(); re-assert whichever notification is current
-            // so a repeated startListening() can't leave one unanswered.
-            refreshForegroundNotification()
+    /**
+     * Low-power mode: the receiver told us a call just began. This process may
+     * be freshly created, so the cached preferences are still defaults —
+     * load the real ones before deciding anything.
+     */
+    private suspend fun beginOnDemandRecording(direction: CallDirection, startId: Int) {
+        val prefsStore = store
+        if (prefsStore != null) currentPrefs = prefsStore.preferences.first()
+        settingsStore?.let { currentSettings = it.settings.first() }
+
+        val directionEnabled = when (direction) {
+            CallDirection.INCOMING -> currentPrefs.incomingEnabled
+            CallDirection.OUTGOING -> currentPrefs.outgoingEnabled
         }
-        return START_STICKY
+        if (currentPrefs.masterEnabled && directionEnabled) {
+            awaitShizukuIfPresent()
+            startRecording(direction)
+        }
+        // Nothing is being recorded (disabled, failed, or the call already
+        // ended): don't sit in the foreground with a notification.
+        if (onDemand && !isCapturing) stopSelf(startId)
+    }
+
+    /**
+     * A freshly started process needs a moment to reconnect to Shizuku (its
+     * user service dies with the app process). Give it a short window so the
+     * recording uses the real call-audio tap instead of the in-app fallback.
+     */
+    private suspend fun awaitShizukuIfPresent() {
+        if (ShizukuBridge.isReady() || !ShizukuBridge.isInstalled(this)) return
+        withTimeoutOrNull(SHIZUKU_WAIT_MILLIS) {
+            ShizukuBridge.state.first { it == ShizukuState.READY }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        isRunning = false
+        isTrackingCalls = false
         if (::callStateTracker.isInitialized) callStateTracker.stop()
         if (isCapturing) {
             // Short, bounded cleanup (stop AudioRecord, close the file) —
@@ -414,7 +517,7 @@ class CallRecordingService : Service() {
             prefsStore.setCapability(RecordingCapability.SUPPORTED)
             return
         }
-        if (!isForeground || durationMillis < MIN_DURATION_FOR_SILENT_VERDICT_MILLIS) return
+        if (!isForeground || onDemand || durationMillis < MIN_DURATION_FOR_SILENT_VERDICT_MILLIS) return
         if (prefsStore.capability.first() == RecordingCapability.SUPPORTED) return
         prefsStore.setCapability(RecordingCapability.SILENT)
     }
@@ -501,6 +604,20 @@ class CallRecordingService : Service() {
     companion object {
         private const val TAG = "CallRecordingService"
         const val ACTION_STOP_RECORDING = "com.saimum.callmanager.recording.ACTION_STOP_RECORDING"
+        const val ACTION_CALL_STARTED = "com.saimum.callmanager.recording.ACTION_CALL_STARTED"
+        const val ACTION_CALL_ENDED = "com.saimum.callmanager.recording.ACTION_CALL_ENDED"
+        private const val EXTRA_DIRECTION = "direction"
+        private const val SHIZUKU_WAIT_MILLIS = 3_000L
+
+        /** True while a service instance exists in this process (either mode). */
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        /** True while the always-on service is watching call state itself. */
+        @Volatile
+        var isTrackingCalls: Boolean = false
+            private set
         private const val NOTIFICATION_CHANNEL_ID = "call_recording"
         private const val RESULT_CHANNEL_ID = "call_recording_result"
         private const val NOTIFICATION_ID = 1001
@@ -517,6 +634,35 @@ class CallRecordingService : Service() {
                 ContextCompat.startForegroundService(context, Intent(context, CallRecordingService::class.java))
             } catch (e: Exception) {
                 Log.w(TAG, "Couldn't start the call-listening service", e)
+            }
+        }
+
+        /**
+         * Low-power mode: starts the service for the call that just began.
+         * Called from [CallStateReceiver] — i.e. from the background — so
+         * Android may refuse; returns false instead of throwing then.
+         */
+        fun beginCallRecording(context: Context, direction: CallDirection): Boolean = try {
+            val intent = Intent(context, CallRecordingService::class.java).apply {
+                action = ACTION_CALL_STARTED
+                putExtra(EXTRA_DIRECTION, direction.name)
+            }
+            ContextCompat.startForegroundService(context, intent)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Couldn't start the service for this call", e)
+            false
+        }
+
+        /** Low-power mode: the call is over — finish the recording and stop. No-op if nothing is running. */
+        fun endCallRecording(context: Context) {
+            if (!isRunning) return
+            try {
+                context.startService(
+                    Intent(context, CallRecordingService::class.java).apply { action = ACTION_CALL_ENDED }
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Couldn't tell the service the call ended", e)
             }
         }
 

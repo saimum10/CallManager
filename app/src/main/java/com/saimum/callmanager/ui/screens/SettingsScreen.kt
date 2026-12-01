@@ -108,6 +108,21 @@ fun SettingsScreen(onBack: () -> Unit, viewModel: SettingsViewModel = viewModel(
         ) {
             SectionCard(title = "Call recording") {
                 SettingsSwitchRow(
+                    label = "Low-power mode (no always-on service)",
+                    checked = uiState.recordingSettings.lowPowerMode,
+                    onCheckedChange = viewModel::setLowPowerMode
+                )
+                Text(
+                    "Removes the permanent notification and the background service — " +
+                        "Android wakes the app only when a call starts. Works best with " +
+                        "Shizuku connected (audio is captured outside the app) and the app " +
+                        "exempt from battery optimization. Without those, Android may refuse " +
+                        "to start recording from the background; if calls stop being " +
+                        "recorded, turn this off.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                SettingsSwitchRow(
                     label = "Include call direction in file name",
                     checked = uiState.recordingSettings.includeDirectionInFileName,
                     onCheckedChange = viewModel::setIncludeDirectionInFileName

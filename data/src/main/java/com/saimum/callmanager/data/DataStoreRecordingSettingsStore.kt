@@ -25,6 +25,7 @@ class DataStoreRecordingSettingsStore(private val context: Context) : RecordingS
         val NOTIFY_ON_FINISH = booleanPreferencesKey("notify_on_finish")
         val CUSTOM_FOLDER_URI = stringPreferencesKey("custom_folder_uri")
         val FORCE_SPEAKERPHONE = booleanPreferencesKey("force_speakerphone_while_recording")
+        val LOW_POWER_MODE = booleanPreferencesKey("low_power_mode")
     }
 
     override val settings: Flow<RecordingSettings> =
@@ -37,6 +38,7 @@ class DataStoreRecordingSettingsStore(private val context: Context) : RecordingS
             prefs[Keys.AUTO_DELETE] = updated.autoDeleteInterval.name
             prefs[Keys.NOTIFY_ON_FINISH] = updated.notifyOnFinish
             prefs[Keys.FORCE_SPEAKERPHONE] = updated.forceSpeakerphoneWhileRecording
+            prefs[Keys.LOW_POWER_MODE] = updated.lowPowerMode
 
             // Bound to locals before the null-check: Kotlin can't smart-cast a
             // property declared in another Gradle module (core-recording here)
@@ -67,6 +69,7 @@ class DataStoreRecordingSettingsStore(private val context: Context) : RecordingS
         maxStorageBytes = this[Keys.MAX_STORAGE_BYTES],
         notifyOnFinish = this[Keys.NOTIFY_ON_FINISH] ?: true,
         customFolderUri = this[Keys.CUSTOM_FOLDER_URI],
-        forceSpeakerphoneWhileRecording = this[Keys.FORCE_SPEAKERPHONE] ?: false
+        forceSpeakerphoneWhileRecording = this[Keys.FORCE_SPEAKERPHONE] ?: false,
+        lowPowerMode = this[Keys.LOW_POWER_MODE] ?: false
     )
 }

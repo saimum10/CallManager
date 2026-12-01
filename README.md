@@ -42,6 +42,23 @@ same way Shizuku-based call recorders work.
 
 Shizuku has to be running again after a reboot (unless you use root).
 
+## Low-power mode (experimental)
+
+By default the app keeps a small foreground service (with a notification)
+running so the microphone is usable the moment a call starts. **Settings →
+Call recording → Low-power mode** removes that: a manifest-registered
+`PHONE_STATE` receiver lets Android wake the app only when a call starts, the
+recording service lives for that one call, then stops itself.
+
+- Works best with Shizuku connected and the app exempt from battery
+  optimization (the Shizuku card does both). Without them, Android 12+ may
+  refuse to start a foreground service / open the mic from the background.
+- Right after the app process is started by a call, the app waits up to 3 s
+  for Shizuku to reconnect, so the first moments of a call can be missed.
+- If a call isn't recorded, check `adb logcat -s CallStateReceiver
+  CallRecordingService` — it logs when Android refuses the start. Then turn
+  low-power mode off to get the always-on behaviour back.
+
 ## Permission
 
 |---|---|

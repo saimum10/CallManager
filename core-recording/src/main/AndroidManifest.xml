@@ -28,6 +28,21 @@
             android:name="com.saimum.callmanager.recording.CallRecordingService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!--
+            Low-power mode: Android itself wakes the app when the call state
+            changes, so no always-on service is needed. exported=false is
+            fine — the system is allowed to deliver its own broadcasts to a
+            non-exported receiver. The receiver does nothing unless the user
+            turned on low-power mode (see CallStateReceiver).
+        -->
+        <receiver
+            android:name="com.saimum.callmanager.recording.CallStateReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.PHONE_STATE" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

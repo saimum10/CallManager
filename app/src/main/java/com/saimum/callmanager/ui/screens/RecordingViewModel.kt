@@ -23,6 +23,7 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -160,7 +161,10 @@ class RecordingViewModel(application: Application) : AndroidViewModel(applicatio
             store?.setCapability(probeResult)
             if (probeResult != RecordingCapability.INIT_UNSUPPORTED) {
                 store?.setMasterEnabled(true)
-                CallRecordingService.startListening(getApplication())
+                // In low-power mode nothing needs to stay running — the
+                // system wakes the app when a call starts.
+                val lowPowerMode = RecordingServiceLocator.settingsStore?.settings?.first()?.lowPowerMode == true
+                if (!lowPowerMode) CallRecordingService.startListening(getApplication())
             }
             // If INIT_UNSUPPORTED, we deliberately do NOT enable the master
             // toggle — the persisted capability drives the UI's

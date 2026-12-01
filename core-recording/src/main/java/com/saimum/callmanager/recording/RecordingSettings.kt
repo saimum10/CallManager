@@ -27,5 +27,18 @@ data class RecordingSettings(
      * call recorders (e.g. SW Call Recorder) rely on as their real fallback
      * on hardware where the "proper" tap doesn't work.
      */
-    val forceSpeakerphoneWhileRecording: Boolean = false
+    val forceSpeakerphoneWhileRecording: Boolean = false,
+    /**
+     * Low-power (on-demand) mode: no always-on foreground service and no
+     * permanent notification. A manifest-registered PHONE_STATE receiver
+     * ([CallStateReceiver]) lets Android wake the app only when a call
+     * starts; the recording service then lives for the length of that one
+     * call and stops itself afterwards.
+     *
+     * Trade-off: Android restricts starting a foreground service / opening
+     * the microphone from the background. This works best with Shizuku
+     * (audio is captured in the shell process) and the app exempt from
+     * battery optimization. Off by default.
+     */
+    val lowPowerMode: Boolean = false
 )

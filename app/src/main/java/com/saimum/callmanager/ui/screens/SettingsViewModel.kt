@@ -12,11 +12,13 @@ import androidx.lifecycle.viewModelScope
 import com.saimum.callmanager.data.ThemeMode
 import com.saimum.callmanager.data.ThemePreferencesStore
 import com.saimum.callmanager.recording.AutoDeleteInterval
+import com.saimum.callmanager.recording.CallRecordingService
 import com.saimum.callmanager.recording.RecordingSettings
 import com.saimum.callmanager.recording.RecordingServiceLocator
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flowOn
@@ -106,6 +108,28 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun setForceSpeakerphoneWhileRecording(enabled: Boolean) {
         updateSettings { it.copy(forceSpeakerphoneWhileRecording = enabled) }
+    }
+
+    /**
+     * Switches between the always-on listening service and low-power mode
+     * (system wakes the app per call). Done here, while the app is on
+     * screen, because this is the one moment a foreground service may be
+     * started again when switching back.
+     */
+    fun setLowPowerMode(enabled: Boolean) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            settingsStore?.update { it.copy(lowPowerMode = enabled) }
+            val master = RecordingServiceLocator.preferencesStore?.preferences?.first()?.masterEnabled == true
+            if (!master) return@launch
+            if (enabled) {
+                CallRecordingService.stopListening(app)
+            } else if (isGranted(app, android.Manifest.permission.RECORD_AUDIO) &&
+                isGranted(app, android.Manifest.permission.READ_PHONE_STATE)
+            ) {
+                CallRecordingService.startListening(app)
+            }
+        }
     }
 
     /** Pass null to clear it and go back to app-private storage only. */

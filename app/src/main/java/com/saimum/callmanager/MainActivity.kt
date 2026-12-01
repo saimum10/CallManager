@@ -60,7 +60,14 @@ class MainActivity : ComponentActivity() {
                 Manifest.permission.READ_PHONE_STATE
             ).all { ContextCompat.checkSelfPermission(this@MainActivity, it) == PackageManager.PERMISSION_GRANTED }
 
+            val lowPowerMode = RecordingServiceLocator.settingsStore?.settings?.first()?.lowPowerMode == true
+
             when {
+                // Low-power mode: Android wakes the app per call via
+                // CallStateReceiver — nothing to keep running. Drop a
+                // leftover always-on service if one is still alive.
+                masterEnabled && permissionsGranted && lowPowerMode ->
+                    if (CallRecordingService.isTrackingCalls) CallRecordingService.stopListening(this@MainActivity)
                 masterEnabled && permissionsGranted ->
                     CallRecordingService.startListening(this@MainActivity)
                 // Toggle says "on" but the permissions are gone (revoked in
